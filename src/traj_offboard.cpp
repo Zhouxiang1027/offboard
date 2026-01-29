@@ -3,7 +3,6 @@
 #include <px4_msgs/msg/vehicle_command.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <Eigen/Dense>
-#include <vector>
 
 using namespace std::chrono_literals;
 using px4_msgs::msg::OffboardControlMode;
@@ -12,22 +11,22 @@ using px4_msgs::msg::VehicleCommand;
 
 class TrajOffboard : public rclcpp::Node {
 public:
-    TrajOffboard() : Node("traj_offboard"), offboard_setpoint_counter_(0), segment_(0) {
+    TrajOffboard() : Node("traj_offboard"), offboard_setpoint_counter_(0) {
         offboard_control_mode_pub_ = create_publisher<OffboardControlMode>("/fmu/in/offboard_control_mode", 10);
         traj_setpoint_pub_ = create_publisher<TrajectorySetpoint>("/fmu/in/trajectory_setpoint", 10);
         vehicle_cmd_pub_ = create_publisher<VehicleCommand>("/fmu/in/vehicle_command", 10);
 
-        // 建议增加起飞点 (0,0,-1.29) 确保起飞平稳
-        waypoints_ = {
-            Eigen::Vector3d(-0.58, 0.0, -1.29), 
-            Eigen::Vector3d(-0.58, -0.08, -1.29),
-            Eigen::Vector3d(0.58, -0.08, -1.29),
-            Eigen::Vector3d(1.2, -0.08, -1.29)
-        };
+        // 只保留两个点：直线起点和终点 (NED: x北 y东 z下)
+        start_p_ = Eigen::Vector3d(-0.58, -0.08, -1.29);
+        end_p_   = Eigen::Vector3d( 1.2 , -0.08, -1.29);
 
-        // 20Hz 运行 (50ms)
-        timer_ = create_wall_timer(50ms, std::bind(&TrajOffboard::onTimer, this));
-        RCLCPP_INFO(get_logger(), "PX4 TrajOffboard Node Initialized");
+        speed_ = 0.5; // m/s（你也可以改快一点）
+        double dist = (end_p_ - start_p_).norm();
+        total_time_ = (speed_ > 1e-3) ? dist / speed_ : 5.0;
+
+        // 建议 50Hz 更稳（20ms）
+        timer_ = create_wall_timer(20ms, std::bind(&TrajOffboard::onTimer, this));
+        RCLCPP_INFO(get_logger(), "PX4 TrajOffboard (2-point straight line) Initialized");
     }
 
 private:
@@ -39,45 +38,53 @@ private:
     uint64_t offboard_setpoint_counter_;
     bool armed_ = false;
     bool offboard_enabled_ = false;
-    rclcpp::Time start_time_{0, 0, RCL_ROS_TIME};
-    size_t segment_;
-    double segment_duration_ = 4.0; 
-    std::vector<Eigen::Vector3d> waypoints_;
+    bool mission_started_ = false;
+
+    Eigen::Vector3d start_p_, end_p_;
+    rclcpp::Time mission_start_time_{0, 0, RCL_ROS_TIME};
+    double speed_ = 0.5;
+    double total_time_ = 5.0;
 
     void onTimer() {
-        // 1. 始终保持发送 Offboard 控制模式心跳
+        // 1) Offboard 心跳必须一直发
         publish_offboard_control_mode();
 
-        if (offboard_setpoint_counter_ < 15) {
-            // 2. 先发几个 Setpoint，让 PX4 准备好
-            publish_static_setpoint();
+        // 2) 先预热：发一段 setpoint（用起点，避免切换瞬间跳变）
+        if (offboard_setpoint_counter_ < 20) {
+            publish_trajectory_setpoint(start_p_);
             offboard_setpoint_counter_++;
             return;
         }
 
-        // 3. 满足心跳后尝试切模式和解锁
+        // 3) 切 Offboard
         if (!offboard_enabled_) {
             set_offboard_mode();
             offboard_enabled_ = true;
             return;
         }
-        
+
+        // 4) 解锁
         if (!armed_) {
             arm_vehicle();
             armed_ = true;
-            start_time_ = now(); // 解锁后开始计时
             return;
         }
 
-        // 4. 执行轨迹
-        publish_trajectory_setpoint();
-    }
+        // 5) 开始任务计时（只在第一次 armed 后触发）
+        if (!mission_started_) {
+            mission_start_time_ = now();
+            mission_started_ = true;
+            RCLCPP_INFO(get_logger(), "Mission started: straight line from start to end.");
+        }
 
-    void publish_static_setpoint() {
-        TrajectorySetpoint msg{};
-        msg.position = {0.0f, 0.0f, -1.29f}; // 初始悬停点
-        msg.timestamp = this->get_clock()->now().nanoseconds() / 1000;
-        traj_setpoint_pub_->publish(msg);
+        // 6) 直线插值
+        double t = (now() - mission_start_time_).seconds();
+        double s = (total_time_ > 1e-6) ? (t / total_time_) : 1.0;
+        if (s > 1.0) s = 1.0;
+        if (s < 0.0) s = 0.0;
+
+        Eigen::Vector3d pos = start_p_ + s * (end_p_ - start_p_);
+        publish_trajectory_setpoint(pos);
     }
 
     void publish_offboard_control_mode() {
@@ -91,33 +98,11 @@ private:
         offboard_control_mode_pub_->publish(msg);
     }
 
-    void publish_trajectory_setpoint() {
-        if (waypoints_.empty()) return;
-        
-        double t = (now() - start_time_).seconds();
-        Eigen::Vector3d pos;
-
-        if (segment_ < waypoints_.size() - 1) {
-            double s = t / segment_duration_;
-            if (s > 1.0) s = 1.0;
-
-            // 五次多项式插值 (Quintic)
-            double h = 10*s*s*s - 15*s*s*s*s + 6*s*s*s*s*s;
-            pos = waypoints_[segment_] + h * (waypoints_[segment_+1] - waypoints_[segment_]);
-
-            if (t >= segment_duration_) {
-                segment_++;
-                start_time_ = now();
-                RCLCPP_INFO(get_logger(), "Moving to segment %zu", segment_);
-            }
-        } else {
-            pos = waypoints_.back();
-        }
-
+    void publish_trajectory_setpoint(const Eigen::Vector3d &pos) {
         TrajectorySetpoint msg{};
+        msg.timestamp = this->get_clock()->now().nanoseconds() / 1000;
         msg.position = {float(pos.x()), float(pos.y()), float(pos.z())};
         msg.yaw = 0.0f;
-        msg.timestamp = this->get_clock()->now().nanoseconds() / 1000;
         traj_setpoint_pub_->publish(msg);
     }
 
@@ -127,7 +112,7 @@ private:
     }
 
     void set_offboard_mode() {
-        // Base mode 1, custom mode 6 (PX4 Offboard)
+        // PX4: param1=1 (custom), param2=6 (Offboard)
         publish_vehicle_command(VehicleCommand::VEHICLE_CMD_DO_SET_MODE, 1.0f, 6.0f);
         RCLCPP_INFO(get_logger(), "Switching to Offboard...");
     }
